@@ -1,0 +1,359 @@
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <DHT.h>
+#include <ArduinoJson.h>
+#include <SPI.h>
+#include <SD.h>
+
+// ---------- WIFI ----------
+const char* WIFI_SSID = "PU_STUDENT_WIFI";
+const char* WIFI_PASSWORD = "PU@student#";
+
+const char* API_URL =
+  "http://172.10.22.202:3000/api/telemetry";
+
+// ---------- PINS ----------
+#define DHT_PIN   5
+#define DHT_TYPE  DHT22
+#define VIB_PIN   27
+#define DOOR_PIN  33
+
+#define SD_CS     13
+#define SD_SCK    25
+#define SD_MOSI   23
+#define SD_MISO   32
+
+// Most SW-420 modules trigger LOW.
+#define VIB_ACTIVE LOW
+
+// Preset coordinates, not live GPS.
+const double PRESET_LAT = 22.842204;
+const double PRESET_LON = 75.852329;
+
+// ---------- OBJECTS ----------
+DHT dht(DHT_PIN, DHT_TYPE);
+SPIClass sdSPI(HSPI);
+
+bool sdReady = false;
+bool wifiWasConnected = false;
+
+int lastVibrationState = HIGH;
+int lastDoorState = HIGH;
+
+unsigned long lastSend = 0;
+const unsigned long SEND_INTERVAL = 2000;
+
+// ---------- WIFI ----------
+void connectWiFi() {
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+
+  Serial.print("Connecting to WiFi...");
+  unsigned long start = millis();
+
+  while (WiFi.status() != WL_CONNECTED &&
+         millis() - start < 15000) {
+    delay(500);
+    Serial.print(".");
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    wifiWasConnected = true;
+    Serial.println("\nWiFi connected!");
+    Serial.print("ESP32 IP: ");
+    Serial.println(WiFi.localIP());
+  } else {
+    Serial.println("\nWiFi connection failed");
+  }
+}
+
+// ---------- SD LOGGING ----------
+void logEvent(
+  const char* eventType,
+  float temperature,
+  float humidity,
+  bool vibration,
+  const char* doorStatus,
+  float x,
+  float y,
+  float z
+) {
+  if (!sdReady) {
+    Serial.println("SD LOG FAILED: card unavailable");
+    return;
+  }
+
+  File file = SD.open("/coldguard_log.csv", FILE_APPEND);
+
+  if (!file) {
+    Serial.println("SD LOG FAILED: could not open file");
+    return;
+  }
+
+  file.print(millis());
+  file.print(",");
+  file.print(eventType);
+  file.print(",");
+
+  if (!isnan(temperature)) file.print(temperature, 2);
+  file.print(",");
+
+  if (!isnan(humidity)) file.print(humidity, 2);
+  file.print(",");
+
+  file.print(vibration ? "YES" : "NO");
+  file.print(",");
+  file.print(doorStatus);
+  file.print(",");
+  file.print(x, 2);
+  file.print(",");
+  file.print(y, 2);
+  file.print(",");
+  file.print(z, 2);
+  file.print(",");
+  file.print(PRESET_LAT, 6);
+  file.print(",");
+  file.println(PRESET_LON, 6);
+
+  file.flush();
+  bool writeOK = (file.getWriteError() == 0);
+  file.close();
+
+  Serial.println(writeOK
+    ? "Event data: LOGGED TO SD"
+    : "SD LOG FAILED: write error");
+}
+
+// ---------- SEND DATA TO API ----------
+bool sendToAPI(
+  const char* eventType,
+  bool vibrationDetected,
+  const char* doorStatus
+) {
+  float humidity = dht.readHumidity();
+  float temperature = dht.readTemperature();
+
+  float x = NAN, y = NAN, z = NAN;
+
+  StaticJsonDocument<512> doc;
+
+  doc["deviceId"] = "ColdGuard-ESP32";
+  doc["uptimeMs"] = millis();
+  doc["eventType"] = eventType;
+
+  if (!isnan(temperature)) {
+    doc["temperatureC"] = temperature;
+    doc["waterproofTemperatureC"] = temperature;
+    doc["waterproofTemperatureSource"] = "DHT22_SUBSTITUTE";
+  } else {
+    doc["temperatureC"] = nullptr;
+    doc["waterproofTemperatureC"] = nullptr;
+    doc["waterproofTemperatureSource"] = "UNAVAILABLE";
+  }
+
+  if (!isnan(humidity)) {
+    doc["humidityPercent"] = humidity;
+  } else {
+    doc["humidityPercent"] = nullptr;
+  }
+
+  doc["vibrationDetected"] = vibrationDetected;
+  doc["doorStatus"] = doorStatus;
+
+  if (vibrationDetected) {
+    // Software-generated demo values, not MPU measurements.
+    x = random(-250, 251) / 100.0;
+    y = random(-250, 251) / 100.0;
+    z = 9.81 + random(-100, 101) / 100.0;
+
+    JsonObject xyz = doc.createNestedObject("xyz");
+    xyz["x"] = x;
+    xyz["y"] = y;
+    xyz["z"] = z;
+    xyz["source"] = "SIMULATED";
+
+    JsonObject location = doc.createNestedObject("location");
+    location["latitude"] = PRESET_LAT;
+    location["longitude"] = PRESET_LON;
+    location["source"] = "PRESET";
+
+    Serial.println("!!! VIBRATION DETECTED !!!");
+    Serial.println("SW-420: REAL SENSOR TRIGGER");
+
+    Serial.println("XYZ source: SIMULATED");
+    Serial.print("MPU X: "); Serial.println(x, 2);
+    Serial.print("MPU Y: "); Serial.println(y, 2);
+    Serial.print("MPU Z: "); Serial.println(z, 2);
+
+    Serial.println("Location source: PRESET");
+    Serial.print("Latitude: "); Serial.println(PRESET_LAT, 6);
+    Serial.print("Longitude: "); Serial.println(PRESET_LON, 6);
+  } else {
+    doc["xyz"] = nullptr;
+    doc["location"] = nullptr;
+  }
+
+  String payload;
+  serializeJson(doc, payload);
+
+  bool apiSuccess = false;
+
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("API SEND FAILED: WiFi disconnected");
+  } else {
+    HTTPClient http;
+    http.setTimeout(3000);
+    http.begin(API_URL);
+    http.addHeader("Content-Type", "application/json");
+
+    int httpCode = http.POST(payload);
+
+    if (httpCode >= 200 && httpCode < 300) {
+      Serial.print("API SEND SUCCESS: HTTP ");
+      Serial.println(httpCode);
+      apiSuccess = true;
+    } else {
+      Serial.print("API SEND FAILED: HTTP ");
+      Serial.println(httpCode);
+
+      if (httpCode < 0) {
+        Serial.println(http.errorToString(httpCode));
+      }
+    }
+
+    http.end();
+  }
+
+  if (apiSuccess) {
+    Serial.println(payload);
+  }
+
+  logEvent(
+    eventType, temperature, humidity,
+    vibrationDetected, doorStatus, x, y, z
+  );
+
+  return apiSuccess;
+}
+
+// ---------- SETUP ----------
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+
+  pinMode(VIB_PIN, INPUT_PULLUP);
+  pinMode(DOOR_PIN, INPUT_PULLUP);
+
+  lastVibrationState = digitalRead(VIB_PIN);
+  lastDoorState = digitalRead(DOOR_PIN);
+
+  dht.begin();
+  randomSeed(micros());
+
+  // SD initialization
+  sdSPI.begin(SD_SCK, SD_MISO, SD_MOSI, SD_CS);
+
+  if (SD.begin(SD_CS, sdSPI, 1000000)) {
+    sdReady = true;
+    Serial.println("SD CARD READY");
+
+    if (!SD.exists("/coldguard_log.csv")) {
+      File file = SD.open("/coldguard_log.csv", FILE_WRITE);
+      if (file) {
+        file.println(
+          "Millis,Event,TemperatureC,Humidity,"
+          "Vibration,DoorStatus,X,Y,Z,Latitude,Longitude"
+        );
+        file.close();
+      }
+    }
+  } else {
+    Serial.println("SD CARD INIT FAILED");
+  }
+
+  connectWiFi();
+  Serial.println("ColdGuard System Ready");
+}
+
+// ---------- MAIN LOOP ----------
+void loop() {
+  // WiFi reconnect
+  if (WiFi.status() != WL_CONNECTED) {
+    if (wifiWasConnected) {
+      Serial.println("WiFi disconnected");
+      wifiWasConnected = false;
+    }
+
+    static unsigned long lastReconnect = 0;
+
+    if (millis() - lastReconnect >= 10000) {
+      lastReconnect = millis();
+      WiFi.reconnect();
+    }
+  } else {
+    wifiWasConnected = true;
+  }
+
+  int vibrationState = digitalRead(VIB_PIN);
+  int doorState = digitalRead(DOOR_PIN);
+
+  // SW-420 new vibration activation
+  if (vibrationState == VIB_ACTIVE &&
+      lastVibrationState != VIB_ACTIVE) {
+    delay(30);
+    vibrationState = digitalRead(VIB_PIN);
+
+    if (vibrationState == VIB_ACTIVE) {
+      sendToAPI(
+        "vibration", true,
+        doorState == LOW ? "CLOSED" : "OPEN"
+      );
+    }
+  }
+
+  lastVibrationState = vibrationState;
+
+  // Door status change
+  if (doorState != lastDoorState) {
+    delay(30);
+    doorState = digitalRead(DOOR_PIN);
+
+    if (doorState != lastDoorState) {
+      const char* status =
+        doorState == LOW ? "CLOSED" : "OPEN";
+
+      Serial.print("DOOR STATUS: ");
+      Serial.println(status);
+
+      sendToAPI("door_change", false, status);
+      lastDoorState = doorState;
+    }
+  }
+
+  // Periodic telemetry every 2 seconds
+  if (millis() - lastSend >= SEND_INTERVAL) {
+    lastSend = millis();
+
+    float humidity = dht.readHumidity();
+    float temperature = dht.readTemperature();
+
+    if (!isnan(temperature)) {
+      Serial.print("DHT22 Temperature: ");
+      Serial.print(temperature, 1);
+      Serial.println(" C");
+    }
+
+    if (!isnan(humidity)) {
+      Serial.print("DHT22 Humidity: ");
+      Serial.print(humidity, 1);
+      Serial.println(" %");
+    }
+
+    sendToAPI(
+      "telemetry", false,
+      doorState == LOW ? "CLOSED" : "OPEN"
+    );
+  }
+
+  delay(10);
+}
